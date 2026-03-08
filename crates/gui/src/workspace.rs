@@ -1,7 +1,12 @@
 use crate::{
     components::{
         command_notifications::CommandNotifications, command_watcher::CommandWatcher,
-        creation_modal::CreationModal, operation::Operation,
+        creation_modal::CreationModal,
+        html_widget::{
+            HtmlWidget, TemplateData, collections_to_html, load_template, table_headers_to_html,
+            table_rows_to_html,
+        },
+        operation::Operation,
     },
     keybinding_mode::{Mode, global_mode_is_vim, set_global_mode},
     themes::catppuccin_macchiato::{crust, green, surface0},
@@ -52,6 +57,7 @@ pub struct Workspace {
     pub creation_modal: Option<Entity<CreationModal>>,
     pub creation_view_entities: Vec<(String, Entity<CreationModal>)>,
     pub pinned_creation_view_entities: Vec<(u32, String, Entity<CreationModal>)>,
+    pub html_widgets: Vec<Entity<HtmlWidget>>,
     tables_need_recreation: bool,
     pinned_sizes: HashMap<u32, (f32, f32)>,
     pinned_drag: Option<(u32, ModalFrameDrag)>,
@@ -98,6 +104,9 @@ impl Workspace {
         let command_watcher = cx.new(CommandWatcher::new);
         let command_notifications = cx.new(|cx| CommandNotifications::new(services.clone(), cx));
 
+        // Create HTML widgets from templates + Rust data
+        let html_widgets = Self::create_html_widgets(&state, cx);
+
         let mut workspace = Self {
             state,
             services,
@@ -110,6 +119,7 @@ impl Workspace {
             creation_modal: None,
             creation_view_entities: vec![],
             pinned_creation_view_entities: vec![],
+            html_widgets,
             tables_need_recreation: false,
             pinned_sizes: HashMap::new(),
             pinned_drag: None,
@@ -175,6 +185,89 @@ impl Workspace {
             .iter()
             .map(|v| (v.view_id, (v.width as f32, v.height as f32)))
             .collect();
+
+        // Refresh HTML widgets with latest data
+        self.html_widgets = Self::create_html_widgets(&self.state, cx);
+    }
+
+    /// Create HTML widget entities from template files, injecting Rust data
+    fn create_html_widgets(
+        state: &domain::dirty::gpui::State,
+        cx: &mut Context<Self>,
+    ) -> Vec<Entity<HtmlWidget>> {
+        use crate::components::html_widget::list_templates;
+
+        let templates = list_templates();
+        let mut widgets = Vec::new();
+
+        for template_file in &templates {
+            let template_html = load_template(template_file);
+            let mut data = TemplateData::new();
+
+            // Inject data based on template name
+            let base_name = template_file.trim_end_matches(".html");
+            match base_name {
+                "collection_list" => {
+                    data.set("collections", collections_to_html(&state.collections));
+                }
+                "table_view" => {
+                    // Create one widget per active table
+                    for (_view_id, table_name, table_data) in &state.tables {
+                        let mut table_template_data = TemplateData::new();
+                        let mut headers: Vec<String> = table_data
+                            .iter()
+                            .flat_map(|row| row.keys().cloned())
+                            .collect::<std::collections::HashSet<_>>()
+                            .into_iter()
+                            .collect();
+                        headers.sort();
+
+                        table_template_data
+                            .set("table_name", table_name.clone());
+                        table_template_data
+                            .set("headers", table_headers_to_html(&headers));
+                        table_template_data
+                            .set("rows", table_rows_to_html(table_data, &headers));
+
+                        let widget = cx.new(|_| {
+                            HtmlWidget::new(
+                                table_name.clone(),
+                                template_html.clone(),
+                                table_template_data,
+                                600.0,
+                                400.0,
+                            )
+                        });
+                        widgets.push(widget);
+                    }
+                    continue; // Skip the default single-widget creation below
+                }
+                _ => {
+                    // Generic template: inject all available data
+                    data.set("collections", collections_to_html(&state.collections));
+                }
+            }
+
+            let widget_name = base_name.replace('_', " ");
+            let widget_name = format!(
+                "{}{}",
+                widget_name[..1].to_uppercase(),
+                &widget_name[1..]
+            );
+
+            let widget = cx.new(|_| {
+                HtmlWidget::new(
+                    widget_name,
+                    template_html,
+                    data,
+                    500.0,
+                    350.0,
+                )
+            });
+            widgets.push(widget);
+        }
+
+        widgets
     }
 
     pub fn view(
@@ -991,6 +1084,11 @@ impl Render for Workspace {
                 self.creation_view_entities
                     .iter()
                     .map(|(_, entity)| entity.clone()),
+            )
+            .children(
+                self.html_widgets
+                    .iter()
+                    .map(|entity| entity.clone()),
             );
         if self.has_active_special_view("command_buffer") {
             active_views = active_views.child(self.command_watcher.clone());
